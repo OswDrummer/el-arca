@@ -1,22 +1,33 @@
-import sqlite3
-import re
 import os
+import re
+import sqlite3
 
-RUTA_BASE = os.path.dirname(__file__)
-RUTA_BD = os.path.join(RUTA_BASE, "El_Arca.db")
-RUTA_PELIS = os.path.join(RUTA_BASE, "peliculas.txt")
-RUTA_MUSICA = os.path.join(RUTA_BASE, "musica.txt")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+RUTA_BD = os.path.join(BASE_DIR, "El_Arca.db")
+RUTA_MUSICA = os.path.join(BASE_DIR, "musica.txt")
+RUTA_PELICULAS = os.path.join(BASE_DIR, "peliculas.txt")
 
-def crear_base_de_datos():
-    conn = sqlite3.connect(RUTA_BD)
-    cursor = conn.cursor()
 
-    cursor.execute("DROP TABLE IF EXISTS peliculas")
-    cursor.execute("DROP TABLE IF EXISTS albumes")
-    cursor.execute("DROP TABLE IF EXISTS artistas")
-
+def crear_tablas(cursor):
     cursor.execute("""
-        CREATE TABLE peliculas (
+        CREATE TABLE IF NOT EXISTS artistas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT UNIQUE NOT NULL
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS albumes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            artista_id INTEGER,
+            titulo_album TEXT NOT NULL,
+            anio_lanzamiento INTEGER,
+            bitrate TEXT,
+            formato TEXT,
+            FOREIGN KEY (artista_id) REFERENCES artistas (id)
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS peliculas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             saga TEXT,
             titulo TEXT NOT NULL,
@@ -28,148 +39,175 @@ def crear_base_de_datos():
         )
     """)
 
-    cursor.execute("""
-        CREATE TABLE artistas (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nombre TEXT UNIQUE NOT NULL
-        )
-    """)
 
-    cursor.execute("""
-        CREATE TABLE albumes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            artista_id INTEGER,
-            titulo_album TEXT NOT NULL,
-            anio_lanzamiento INTEGER,
-            bitrate TEXT,
-            formato TEXT,
-            FOREIGN KEY (artista_id) REFERENCES artistas (id)
-        )
-    """)
+def limpiar_texto(texto):
+    texto = re.sub(r"\s+", " ", texto).strip()
+    texto = re.sub(r"\*+$", "", texto).strip()
+    return texto
 
-    conn.commit()
-    conn.close()
+
+def parsear_etiqueta_audio(etiqueta):
+    etiqueta_limpia = limpiar_texto(etiqueta)
+    formato = None
+    bitrate = None
+
+    # Ejemplos: "Opus 256k", "Mp3 128kbps", "Mp3 64kbps", "256k"
+    m = re.match(r"^(Opus|Mp3|MP3|FLAC|Flac)?\s*(\d+\s*(?:k|kbps))?$", etiqueta_limpia, re.IGNORECASE)
+    if m:
+        if m.group(1):
+            fmt = m.group(1).lower()
+            formato = "MP3" if fmt == "mp3" else fmt.capitalize()
+        if m.group(2):
+            bitrate = m.group(2).replace(" ", "")
+            if not formato and "k" in bitrate.lower():
+                formato = "Opus"
+
+    if not formato and etiqueta_limpia:
+        formato = etiqueta_limpia
+
+    return formato, bitrate
+
+
+def cargar_musica(cursor, ruta_txt):
+    if not os.path.exists(ruta_txt):
+        print(f"Aviso: no se encontró {ruta_txt}")
+        return
+
+    with open(ruta_txt, "r", encoding="utf-8") as f:
+        lineas = [linea.rstrip("\r\n") for linea in f]
+
+    artista_actual = None
+    artista_id_actual = None
+    en_bloque_albumes = False
+
+    for linea_cruda in lineas:
+        linea = linea_cruda.strip()
+
+        if not linea:
+            # Línea en blanco separa bloques de artistas
+            en_bloque_albumes = False
+            continue
+
+        if not en_bloque_albumes:
+            artista_actual = limpiar_texto(linea)
+            cursor.execute("INSERT OR IGNORE INTO artistas (nombre) VALUES (?)", (artista_actual,))
+            cursor.execute("SELECT id FROM artistas WHERE nombre = ?", (artista_actual,))
+            fila = cursor.fetchone()
+            artista_id_actual = fila[0] if fila else None
+            en_bloque_albumes = True
+        else:
+            texto = limpiar_texto(linea)
+            corchetes = re.findall(r"\[([^\]]+)\]", texto)
+            sin_corchetes = re.sub(r"\[[^\]]+\]", "", texto).strip()
+
+            anio = None
+            m_anio = re.search(r"\((\d{4})\)\s*$", sin_corchetes)
+            if m_anio:
+                anio = int(m_anio.group(1))
+                titulo_album = limpiar_texto(sin_corchetes[: m_anio.start()])
+            else:
+                titulo_album = limpiar_texto(sin_corchetes)
+
+            formato = None
+            bitrate = None
+            if corchetes:
+                formato, bitrate = parsear_etiqueta_audio(corchetes[-1])
+
+            if artista_id_actual and titulo_album:
+                cursor.execute(
+                    """
+                    INSERT INTO albumes (artista_id, titulo_album, anio_lanzamiento, bitrate, formato)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (artista_id_actual, titulo_album, anio, bitrate, formato),
+                )
+
 
 def calcular_decada(anio):
     if not anio:
-        return "Desconocida"
-    return f"{(anio // 10) * 10}s"
+        return None
+    base = (anio // 10) * 10
+    return f"{base}s"
 
-def procesar_peliculas():
-    if not os.path.exists(RUTA_PELIS):
-        print(f"No se encontró el archivo: {RUTA_PELIS}")
+
+def cargar_peliculas(cursor, ruta_txt):
+    if not os.path.exists(ruta_txt):
+        print(f"Aviso: no se encontró {ruta_txt}")
         return
 
-    conn = sqlite3.connect(RUTA_BD)
-    cursor = conn.cursor()
+    with open(ruta_txt, "r", encoding="utf-8") as f:
+        lineas = [linea.rstrip("\r\n") for linea in f]
 
-    saga_actual = "Independiente"
+    saga_actual = None
 
-    with open(RUTA_PELIS, "r", encoding="utf-8") as file:
-        for line in file:
-            linea = line.strip()
-            if not linea or linea.startswith("#"):
-                continue
+    for linea_cruda in lineas:
+        linea = limpiar_texto(linea_cruda)
+        if not linea:
+            continue
 
-            if linea.startswith("[") and linea.endswith("]"):
-                saga_actual = linea[1:-1].strip()
-                continue
+        if linea.startswith("Saga:"):
+            saga_actual = limpiar_texto(linea.split(":", 1)[1])
+            continue
 
-            match_anio = re.search(r'\((\d{4})\)', linea)
-            anio = int(match_anio.group(1)) if match_anio else None
-            decada = calcular_decada(anio)
+        if linea.lower() == "películas individuales" or linea.lower() == "peliculas individuales":
+            saga_actual = None
+            continue
 
-            match_res = re.search(r'\b(1080p|720p|4K|2160p|480p)\b', linea, re.IGNORECASE)
-            resolucion = match_res.group(1).upper() if match_res else "Desconocida"
+        corchetes = re.findall(r"\[([^\]]+)\]", linea)
+        sin_corchetes = re.sub(r"\[[^\]]+\]", "", linea).strip()
 
-            es_x265 = 1 if "x265" in linea.lower() or "hevc" in linea.lower() else 0
-            es_animada = 1 if "animada" in linea.lower() or "animacion" in linea.lower() else 0
+        anio = None
+        m_anio = re.search(r"\((\d{4})\)\s*$", sin_corchetes)
+        if m_anio:
+            anio = int(m_anio.group(1))
+            titulo = limpiar_texto(sin_corchetes[: m_anio.start()])
+        else:
+            titulo = limpiar_texto(sin_corchetes)
 
-            titulo = re.sub(r'\(\d{4}\)', '', linea)
-            # Se agrega x264 y h264 a la limpieza de palabras reservadas
-            titulo = re.sub(r'\b(1080p|720p|4K|2160p|480p|x265|x264|hevc|h264|animada)\b', '', titulo, flags=re.IGNORECASE)
-            titulo = re.sub(r'\[.*?\]', '', titulo).strip()
+        resolucion = None
+        es_x265 = 0
+        es_animada = 0
 
-            cursor.execute("""
+        for tag in corchetes:
+            t = tag.strip().lower()
+            if re.match(r"^\d{3,4}p$", t):
+                resolucion = t
+            elif "x265" in t or "hevc" in t:
+                es_x265 = 1
+            elif "animad" in t:
+                es_animada = 1
+
+        decada = calcular_decada(anio)
+
+        if titulo:
+            cursor.execute(
+                """
                 INSERT INTO peliculas (saga, titulo, anio_estreno, decada, resolucion, es_x265, es_animada)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (saga_actual, titulo, anio, decada, resolucion, es_x265, es_animada))
+                """,
+                (saga_actual, titulo, anio, decada, resolucion, es_x265, es_animada),
+            )
 
-    conn.commit()
-    conn.close()
 
-def procesar_musica():
-    if not os.path.exists(RUTA_MUSICA):
-        print(f"No se encontró el archivo: {RUTA_MUSICA}")
-        return
-
+def construir_base_datos():
     conn = sqlite3.connect(RUTA_BD)
     cursor = conn.cursor()
 
-    artista_actual_id = None
+    crear_tablas(cursor)
 
-    with open(RUTA_MUSICA, "r", encoding="utf-8") as file:
-        for line in file:
-            linea = line.strip()
-            if not linea or linea.startswith("#"):
-                continue
+    # Limpia y reconstruye desde los archivos fuente para evitar duplicados
+    cursor.execute("DELETE FROM albumes")
+    cursor.execute("DELETE FROM artistas")
+    cursor.execute("DELETE FROM peliculas")
+    cursor.execute("DELETE FROM sqlite_sequence WHERE name IN ('albumes', 'artistas', 'peliculas')")
 
-            # Buscar si la línea contiene un año entre paréntesis: ej. (1997)
-            match_anio = re.search(r'\((\d{4})\)', linea)
-
-            if match_anio:
-                # ES UN ÁLBUM (porque contiene año)
-                if artista_actual_id:
-                    anio = int(match_anio.group(1))
-
-                    # Extraer lo que está entre corchetes, ej: [Mp3 128kbps] u [Opus 256k]
-                    match_corchete = re.search(r'\[(.*?)\]', linea)
-                    etiqueta = match_corchete.group(1).strip() if match_corchete else ""
-
-                    # Determinar Formato
-                    if "MP3" in etiqueta.upper():
-                        formato = "MP3"
-                    elif "FLAC" in etiqueta.upper():
-                        formato = "FLAC"
-                    elif "AAC" in etiqueta.upper() or "M4A" in etiqueta.upper():
-                        formato = "AAC"
-                    elif "OPUS" in etiqueta.upper():
-                        formato = "Opus"
-                    else:
-                        formato = "MP3"  # Fallback por defecto
-
-                    # Extraer Bitrate / Calidad (ej: 128kbps, 256k, 320k)
-                    match_bitrate = re.search(r'\b(\d+k(?:bps)?|VBR|CBR|FLAC)\b', etiqueta, re.IGNORECASE)
-                    bitrate = match_bitrate.group(1) if match_bitrate else (etiqueta if etiqueta else "Desconocido")
-
-                    # Limpiar el título del álbum (quitar año y corchetes)
-                    titulo_album = re.sub(r'\(\d{4}\)', '', linea)
-                    titulo_album = re.sub(r'\[.*?\]', '', titulo_album).strip()
-
-                    cursor.execute("""
-                        INSERT INTO albumes (artista_id, titulo_album, anio_lanzamiento, bitrate, formato)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, (artista_actual_id, titulo_album, anio, bitrate, formato))
-            else:
-                # ES UN ARTISTA (línea limpia sin año entre paréntesis)
-                nombre_artista = linea.strip()
-                cursor.execute("INSERT OR IGNORE INTO artistas (nombre) VALUES (?)", (nombre_artista,))
-                cursor.execute("SELECT id FROM artistas WHERE nombre = ?", (nombre_artista,))
-                res = cursor.fetchone()
-                if res:
-                    artista_actual_id = res[0]
+    cargar_musica(cursor, RUTA_MUSICA)
+    cargar_peliculas(cursor, RUTA_PELICULAS)
 
     conn.commit()
     conn.close()
+    print("Base de datos El_Arca.db reconstruida correctamente.")
+
 
 if __name__ == "__main__":
-    print("Creando estructura de base de datos...")
-    crear_base_de_datos()
-
-    print("Procesando archivo de películas...")
-    procesar_peliculas()
-
-    print("Procesando archivo de música...")
-    procesar_musica()
-
-    print("¡Proceso completado con éxito! La base de datos El_Arca.db ha sido regenerada.")
+    construir_base_datos()
